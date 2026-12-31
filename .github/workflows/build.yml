@@ -1,0 +1,130 @@
+name: Build Externa - Pacific Rim TABS V2
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Baixar arquivos do repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Descompactar V2 e preparar projeto
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem -Filter "PacificRimTABS_V2*.zip" | Select-Object -First 1
+          if (-not $zip) { $zip = Get-ChildItem -Filter "PacificRimTABS*.zip" | Sort-Object LastWriteTime -Descending | Select-Object -First 1 }
+          if (-not $zip) { Write-Error "Nenhum PacificRimTABS*.zip encontrado na raiz."; exit 1 }
+          if (-not (Test-Path "Assembly-CSharp.dll")) { Write-Error "Assembly-CSharp.dll nao encontrado na raiz."; exit 1 }
+
+          Write-Host "Usando pacote: $($zip.Name)"
+          Expand-Archive -Path $zip.FullName -DestinationPath "work" -Force
+          $cs = Get-ChildItem -Path "work" -Recurse -Filter "PacificRimMod.cs" | Select-Object -First 1
+          $src = $cs.Directory.FullName
+
+          Copy-Item "Assembly-CSharp.dll" -Destination "$src/Assembly-CSharp.dll" -Force
+
+          @'
+          <?xml version="1.0" encoding="utf-8"?>
+          <configuration>
+            <packageSources>
+              <add key="nuget.org" value="https://api.nuget.org/v3/index.json" />
+              <add key="BepInEx" value="https://nuget.bepinex.dev/v3/index.json" />
+            </packageSources>
+          </configuration>
+          '@ | Set-Content "$src/NuGet.Config" -Encoding UTF8
+
+          $stubDir = "$src/sirenix_stub"
+          New-Item -ItemType Directory -Force -Path $stubDir | Out-Null
+          Copy-Item "$src/NuGet.Config" "$stubDir/NuGet.Config" -Force
+
+          @'
+          using UnityEngine;
+          namespace Sirenix.OdinInspector {
+              public abstract class SerializedScriptableObject : ScriptableObject { }
+          }
+          '@ | Set-Content "$stubDir/Stub.cs" -Encoding UTF8
+
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>net472</TargetFramework>
+              <AssemblyName>Sirenix.Serialization</AssemblyName>
+              <AssemblyVersion>2.1.13.0</AssemblyVersion>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="UnityEngine.Modules" Version="2019.4.28" IncludeAssets="compile" />
+              <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+            </ItemGroup>
+          </Project>
+          '@ | Set-Content "$stubDir/Sirenix.Serialization.csproj" -Encoding UTF8
+
+          dotnet build "$stubDir/Sirenix.Serialization.csproj" -c Release
+          Copy-Item "$stubDir/bin/Release/net472/Sirenix.Serialization.dll" "$src/Sirenix.Serialization.dll" -Force
+          Remove-Item $stubDir -Recurse -Force
+
+          @'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>net472</TargetFramework>
+              <AssemblyName>PacificRimMod</AssemblyName>
+              <LangVersion>latest</LangVersion>
+              <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="BepInEx.Core" Version="5.4.21" />
+              <PackageReference Include="UnityEngine.Modules" Version="2019.4.28" IncludeAssets="compile" />
+              <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+            </ItemGroup>
+            <ItemGroup>
+              <Reference Include="Assembly-CSharp">
+                <HintPath>Assembly-CSharp.dll</HintPath>
+                <Private>false</Private>
+              </Reference>
+              <Reference Include="Sirenix.Serialization">
+                <HintPath>Sirenix.Serialization.dll</HintPath>
+                <Private>false</Private>
+              </Reference>
+            </ItemGroup>
+          </Project>
+          '@ | Set-Content "$src/PacificRimMod.csproj" -Encoding UTF8
+
+          echo "SRC_DIR=$src" >> $env:GITHUB_ENV
+
+      - name: Compilar PacificRimMod.dll
+        shell: pwsh
+        run: |
+          cd "$env:SRC_DIR"
+          dotnet build PacificRimMod.csproj -c Release
+
+      - name: Empacotar mod pronto para o r2modman
+        shell: pwsh
+        run: |
+          $out = "dist/PacificRimMod"
+          New-Item -ItemType Directory -Force -Path "$out/plugins/PacificRimMod" | Out-Null
+          Copy-Item "$env:SRC_DIR/bin/Release/net472/PacificRimMod.dll" "$out/plugins/PacificRimMod/"
+          Copy-Item "$env:SRC_DIR/PacificRimAssets" "$out/plugins/PacificRimMod/PacificRimAssets" -Recurse
+          Copy-Item "$env:SRC_DIR/icon.png" "$out/"
+          Copy-Item "$env:SRC_DIR/manifest.json" "$out/"
+          Copy-Item "$env:SRC_DIR/README.md" "$out/"
+          Compress-Archive -Path "$out/*" -DestinationPath "PacificRimMod_Pronto.zip" -Force
+
+      - name: Enviar para Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v2.0.${{ github.run_number }}
+          name: "Circulo de Fogo v2.0.${{ github.run_number }}"
+          files: |
+            PacificRimMod_Pronto.zip
